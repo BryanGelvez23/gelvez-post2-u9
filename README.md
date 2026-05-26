@@ -19,6 +19,36 @@ Este repositorio contiene la implementación práctica de Rutinas de Servicio de
 
 ---
 
+## Mecanismos de Bajo Nivel
+
+### 1. Funcionamiento de cada ISR (Interrupt Service Routine)
+Las Rutinas de Servicio de Interrupción diseñadas operan de forma asíncrona al flujo principal de la CPU. Cuando el hardware periférico (teclado) genera un evento, el procesador suspende la ejecución actual, guarda los registros en la pila (`FLAGS`, `CS`, `IP`) y salta a la dirección del controlador personalizado:
+
+* **En `ISR_KB.ASM`:** La rutina toma el control absoluto. Realiza un aislamiento forzado al leer el puerto `60h` (limpiando el buffer físico del chip 8042), procesa el incremento de una variable en memoria, imprime un mensaje mediante la interrupción de video de DOS y envía de manera mandatoria la señal **EOI (End Of Interrupt - `20h`)** al puerto de comandos `20h` del PIC maestro. Esto le notifica al controlador de interrupciones que la línea queda liberada para atender futuros eventos de hardware. Finalmente, finaliza con `IRET` para restaurar el estado del procesador.
+* **En `MASK_KB.ASM`:** No se altera la ISR, sino que se modifica el registro de máscara (**IMR**). Al escribir en el puerto `21h` el bit correspondiente a la línea **IRQ1** en estado `1`, las señales eléctricas procedentes del teclado quedan bloqueadas a nivel de compuerta lógica dentro del integrado del PIC, impidiendo que la CPU sea interrumpida.
+
+---
+
+### 2. Instalación y Restauración del Vector de Interrupción
+Modificar directamente la Tabla de Vectores de Interrupción (IVT) en la dirección física baja `0000:0024h` puede provocar condiciones de carrera si ocurre una interrupción en medio de la escritura de los 4 bytes del puntero (*Far Pointer*). Por ello, se utilizaron de manera estricta los servicios estandarizados y seguros de la **INT 21h de DOS**:
+
+* **Fase de Lectura/Guardado (`AH = 35h`):** Se invoca pasando en el registro `AL` el número de interrupción deseado (`09h`). DOS accede de forma segura a la IVT y retorna en el par de registros `ES:BX` la dirección segmentada original (`Segmento:Offset`) del manejador nativo del BIOS. Esta dirección se almacena en una variable de tipo doble palabra (`dd`) en la sección de datos.
+* **Fase de Modificación/Instalación (`AH = 25h`):** Se configura pasando en `AL` el vector objetivo (`09h`) y en el par `DS:DX` el puntero hacia nuestra función personalizada (`mi_isr`). Al ejecutarse, DOS actualiza la IVT atómicamente. Se habilita inmediatamente la bandera de interrupciones con la instrucción `STI`.
+* **Fase de Restauración (`AH = 25h`):** Al cumplirse la condición de salida en el lazo principal, se deshabilitan temporalmente las interrupciones con `CLI`. Se cargan los registros `DS:DX` con los valores salvados previamente mediante la instrucción `LDS DX, [old_isr]` y se invoca de nuevo el servicio de DOS para dejar el sistema en su estado operativo idéntico al original antes de invocar la función de salida `INT 21h / AH=4Ch`.
+
+---
+
+### 3. Mecánica del Encadenamiento de Interrupciones (Chaining)
+El encadenamiento implementado en `ISR_CHAI.ASM` resuelve el problema del consumo exclusivo de interrupciones. En lugar de finalizar la ISR propia limpiando los buffers y emitiendo el comando `EOI`, se realiza una transferencia de control delegada hacia el manejador original del sistema.
+
+Para lograrlo, se emula el comportamiento exacto de una interrupción de hardware mediante software:
+1.  **`PUSHF` (Push Flags):** Se introducen los bits de estado actuales de la CPU en el Stack, ya que el manejador original espera que los flags hayan sido guardados como si una instrucción `INT` real hubiera ocurrido.
+2.  **`CALL FAR [cs:old_isr]`:** Realiza un salto lejano direccionando de forma indirecta hacia los 4 bytes salvados. El prefijo `cs:` es obligatorio para asegurar que el procesador busque el puntero en el segmento de código actual.
+3.  **Delegación Completa:** El código original del BIOS toma el control, lee el puerto `60h`, gestiona el eco de caracteres en la pantalla, coloca la tecla en la cola circular del sistema operativo y despacha la señal de control `EOI` al PIC.
+4.  **`IRET` final:** Una vez que el handler original termina, su propia instrucción `IRET` devuelve el control a nuestro programa de forma transparente. Esto permite implementar rutinas concurrentes que auditan o extienden el comportamiento del hardware sin alterar la estabilidad del entorno operativo.
+
+---
+
 ## Compilación y Ejecución General
 Para generar los ejecutables planos de DOS (`.COM`) libres de desbordamientos de memoria y colapsos de segmento de código, compile utilizando:
 
